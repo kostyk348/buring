@@ -1,0 +1,495 @@
+/// buring — agent mail with an io_uring-shaped ring: submit SQEs, reap completions, receive
+/// messages from per-agent mailboxes with a read cursor. Zero dependencies (std only).
+namespace buring
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = """
+buring — agent mail with an io_uring-shaped ring (submit → reap → recv), zero dependencies
+
+Usage:
+  buring submit --from A --to B --subject S [--body TEXT | --body-file FILE] [--ring DIR]
+  buring reap [--ring DIR]
+  buring recv --agent A [--all] [--ring DIR]
+  buring peek --agent A [--ring DIR]
+  buring stats [--ring DIR]
+  buring ring [--ring DIR]
+  buring help | --version
+
+Ring layout (default $$BURING_RING or ~/.local/share/buring):
+  sq.log              submission queue (SQEs, one JSON per line)
+  cq.log              completion queue (CQEs, one JSON per line)
+  mail/<agent>.jsonl  delivered messages per recipient
+  cursor/<agent>      read cursor (number of messages already consumed)
+"""
+
+@derive(std.Eq)
+pub struct Fail {
+    pub message: str,
+}
+
+pub fn fail_msg(m: str) -> Fail {
+    Fail { message: m.clone() }
+}
+
+/// Submission queue entry.
+@derive(std.Json)
+pub struct Sqe {
+    pub id: u64,
+    pub from: str,
+    pub to: str,
+    pub subject: str,
+    pub body: str,
+}
+
+/// Completion queue entry.
+@derive(std.Json)
+pub struct Cqe {
+    pub id: u64,
+    pub to: str,
+    pub status: str,
+}
+
+/// Delivered message (what a mailbox stores).
+@derive(std.Json)
+pub struct Msg {
+    pub id: u64,
+    pub from: str,
+    pub to: str,
+    pub subject: str,
+    pub body: str,
+}
+
+pub fn default_ring() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BURING_RING") {
+        .Some(v) => if v.is_empty() { home_ring() } else { v.trim() },
+        .None => home_ring(),
+    }
+}
+
+fn home_ring() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if h.is_empty() { ".".clone() } else { std.path.join(h.trim(), ".local/share/buring") },
+        .None => ".".clone(),
+    }
+}
+
+fn read_lines(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let text: str = std.sys.Fs.read_text(path.clone()) ?? ""
+    for l in std.text.split(text.clone(), "\n") {
+        let t: str = std.text.trim(l.clone())
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+fn append_line(path: str, line: str) -> Result<(), Fail> needs { std.sys.Fs } {
+    let old: str = std.sys.Fs.read_text(path.clone()) ?? ""
+    let next: str = "${old}${line}\n"
+    let bytes: [u8] = next
+    try {
+        std.sys.Fs.write_atomic(path.clone(), bytes)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err(fail_msg("cannot write $path")),
+    }
+}
+
+fn mkdirs(path: str) -> Result<(), Fail> needs { std.os.Libc } {
+    try {
+        std.os.mkdir_all(path.clone())?
+        .Ok(())
+    } catch {
+        std.os.Errno { .. } => .Err(fail_msg("cannot create directory $path")),
+    }
+}
+
+fn parse_sqe(line: str) -> Option<Sqe> {
+    try {
+        .Some(std.json.decode<Sqe>(line.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn parse_cqe(line: str) -> Option<Cqe> {
+    try {
+        .Some(std.json.decode<Cqe>(line.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+fn parse_msg(line: str) -> Option<Msg> {
+    try {
+        .Some(std.json.decode<Msg>(line.clone())?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Ids that already have a completion.
+pub fn completed_ids(cq_lines: Vec<str>) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    for l in cq_lines {
+        match parse_cqe(l) {
+            .Some(c) => ids.push(c.id),
+            .None => (),
+        }
+    }
+    ids
+}
+
+fn has_u64(list: Vec<u64>, want: u64) -> bool {
+    for x in list {
+        if x == want {
+            return true
+        }
+    }
+    false
+}
+
+/// Next submission id: one past the highest id in the queue.
+pub fn next_id(sq_lines: Vec<str>) -> u64 {
+    let best: u64 = 0u64
+    for l in sq_lines {
+        match parse_sqe(l) {
+            .Some(s) => if s.id > best {
+                best = s.id
+            },
+            .None => (),
+        }
+    }
+    best + 1u64
+}
+
+/// Next read cursor: `cur` advanced by `shown`, clamped to `total`.
+pub fn advance_cursor(cur: u64, shown: u64, total: u64) -> u64 {
+    let n: u64 = cur + shown
+    if n > total {
+        total
+    } else {
+        n
+    }
+}
+
+/// Read a cursor file (number of consumed messages), 0 when absent.
+fn read_cursor(path: str) -> u64 needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path.clone()) ?? ""
+    let t: str = std.text.trim(text)
+    if t.is_empty() {
+        return 0u64
+    }
+    let parsed: Result<u64, Fail> = try {
+        .Ok(std.num.parse_u64(t.clone())?)
+    } catch {
+        std.Malformed { .. } => .Err(fail_msg("bad cursor")),
+        std.Overflow { .. } => .Err(fail_msg("bad cursor")),
+    }
+    match parsed {
+        .Ok(v) => v,
+        .Err(_) => 0u64,
+    }
+}
+
+fn render_msg(m: Msg) -> str {
+    let out = "── #${m.id} from ${m.from} → ${m.to}: ${m.subject}\n"
+    if !m.body.is_empty() {
+        out.push("${m.body}\n")
+    }
+    out
+}
+
+fn emit(text: str) -> u8 needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return 0u8
+    }
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+struct Opts {
+    cmd: str,
+    ring: str,
+    from: str,
+    to: str,
+    subject: str,
+    body: str,
+    body_file: str,
+    agent: str,
+    all: bool,
+}
+
+fn default_opts(ring: str) -> Opts {
+    Opts { cmd: "", ring: ring.clone(), from: "", to: "", subject: "", body: "", body_file: "", agent: "", all: false }
+}
+
+fn parse_args(args: Vec<str>, ring: str) -> Result<Opts, Fail> {
+    let o = default_opts(ring)
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--all" {
+            o.all = true
+            i += 1u64
+        } else if a == "--ring" || a == "--from" || a == "--to" || a == "--subject" || a == "--body" || a == "--body-file" || a == "--agent" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("$a needs a value"))
+            }
+            let v: str = args[i + 1].clone()
+            if a == "--ring" {
+                o.ring = v
+            } else if a == "--from" {
+                o.from = v
+            } else if a == "--to" {
+                o.to = v
+            } else if a == "--subject" {
+                o.subject = v
+            } else if a == "--body" {
+                o.body = v
+            } else if a == "--body-file" {
+                o.body_file = v
+            } else if a == "--agent" {
+                o.agent = v
+            }
+            i += 2u64
+        } else if o.cmd.is_empty() {
+            o.cmd = a.clone()
+            i += 1u64
+        } else {
+            return .Err(fail_msg("unexpected argument '$a'"))
+        }
+    }
+    .Ok(o)
+}
+
+fn cmd_submit(o: Opts) -> Result<str, Fail> needs { std.sys.Fs, std.os.Libc } {
+    if o.from.is_empty() || o.to.is_empty() || o.subject.is_empty() {
+        return .Err(fail_msg("submit needs --from, --to and --subject"))
+    }
+    mkdirs(o.ring.clone())?
+    let body: str = if !o.body_file.is_empty() {
+        let br: Result<str, Fail> = try {
+            .Ok(std.sys.Fs.read_text(o.body_file.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .Err(fail_msg("cannot read ${o.body_file}")),
+            std.Malformed { .. } => .Err(fail_msg("${o.body_file} is not valid UTF-8")),
+        }
+        match br {
+            .Ok(v) => v,
+            .Err(e) => { return .Err(e) }
+        }
+    } else {
+        o.body.clone()
+    }
+    let sq_path: str = std.path.join(o.ring.clone(), "sq.log")
+    let sq_lines: Vec<str> = read_lines(sq_path.clone())
+    let id: u64 = next_id(sq_lines)
+    let sqe = Sqe { id: id, from: o.from.clone(), to: o.to.clone(), subject: o.subject.clone(), body: body }
+    append_line(sq_path, std.json.encode(sqe))? 
+    .Ok("submitted sqe ${id}: ${o.from} -> ${o.to} (${o.subject})\n")
+}
+
+fn cmd_reap(o: Opts) -> Result<str, Fail> needs { std.sys.Fs, std.os.Libc } {
+    let sq_path: str = std.path.join(o.ring.clone(), "sq.log")
+    let cq_path: str = std.path.join(o.ring.clone(), "cq.log")
+    let sq_lines: Vec<str> = read_lines(sq_path)
+    let done: Vec<u64> = completed_ids(read_lines(cq_path.clone()))
+    let out = ""
+    let delivered: u64 = 0u64
+    for l in sq_lines {
+        match parse_sqe(l) {
+            .Some(s) => if !has_u64(done.clone(), s.id) {
+                mkdirs(std.path.join(o.ring.clone(), "mail"))?
+                let mbox: str = std.path.join(std.path.join(o.ring.clone(), "mail"), "${s.to}.jsonl")
+                let msg = Msg { id: s.id, from: s.from.clone(), to: s.to.clone(), subject: s.subject.clone(), body: s.body.clone() }
+                append_line(mbox, std.json.encode(msg))?
+                let cqe = Cqe { id: s.id, to: s.to.clone(), status: "delivered".clone() }
+                append_line(cq_path.clone(), std.json.encode(cqe))?
+                out.push("delivered ${s.id} -> ${s.to}\n")
+                delivered += 1u64
+            },
+            .None => (),
+        }
+    }
+    if delivered == 0u64 {
+        return .Ok("reaped: nothing pending\n")
+    }
+    out.push("reaped: ${delivered} completions\n")
+    .Ok(out)
+}
+
+fn cmd_recv(o: Opts) -> Result<str, Fail> needs { std.sys.Fs, std.os.Libc } {
+    if o.agent.is_empty() {
+        return .Err(fail_msg("recv needs --agent"))
+    }
+    mkdirs(std.path.join(o.ring.clone(), "cursor"))?
+    let mbox: str = std.path.join(std.path.join(o.ring.clone(), "mail"), "${o.agent}.jsonl")
+    let lines: Vec<str> = read_lines(mbox.clone())
+    let total: u64 = lines.len()
+    let cur_path: str = std.path.join(std.path.join(o.ring.clone(), "cursor"), o.agent.clone())
+    let start: u64 = if o.all { 0u64 } else { read_cursor(cur_path.clone()) }
+    let out = ""
+    let shown: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total {
+        if i >= start {
+            match parse_msg(lines[i].clone()) {
+                .Some(m) => {
+                    out.push(render_msg(m))
+                    shown += 1u64
+                }
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    if shown == 0u64 {
+        return .Ok("no new messages for ${o.agent} (${total} total)\n")
+    }
+    if !o.all {
+        let next: u64 = advance_cursor(start, shown, total)
+        let bytes: [u8] = "${next}\n"
+        let wr: Result<(), Fail> = try {
+            std.sys.Fs.write_atomic(cur_path.clone(), bytes)?
+            .Ok(())
+        } catch {
+            std.sys.IoError { .. } => .Err(fail_msg("cannot write cursor")),
+        }
+        match wr {
+            .Ok(_) => (),
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    out.push("(${shown} messages, cursor ${start} -> ${advance_cursor(start, shown, total)})\n")
+    .Ok(out)
+}
+
+fn cmd_peek(o: Opts) -> Result<str, Fail> needs { std.sys.Fs } {
+    if o.agent.is_empty() {
+        return .Err(fail_msg("peek needs --agent"))
+    }
+    let mbox: str = std.path.join(std.path.join(o.ring.clone(), "mail"), "${o.agent}.jsonl")
+    let lines: Vec<str> = read_lines(mbox)
+    if lines.len() == 0u64 {
+        return .Ok("mailbox ${o.agent} is empty\n")
+    }
+    let out = ""
+    for l in lines {
+        match parse_msg(l) {
+            .Some(m) => out.push(render_msg(m)),
+            .None => (),
+        }
+    }
+    .Ok(out)
+}
+
+fn cmd_stats(o: Opts) -> Result<str, Fail> needs { std.sys.Fs } {
+    let sq: u64 = read_lines(std.path.join(o.ring.clone(), "sq.log")).len()
+    let cq: u64 = read_lines(std.path.join(o.ring.clone(), "cq.log")).len()
+    let pending: u64 = if sq > cq { sq - cq } else { 0u64 }
+    let out = "ring ${o.ring}\nsq: ${sq} submitted, cq: ${cq} completed, pending: ${pending}\n"
+    let mail_dir: str = std.path.join(o.ring.clone(), "mail")
+    let listed: Vec<std.sys.DirEntry> = std.sys.Fs.list(mail_dir.clone()) ?? Vec.new<std.sys.DirEntry>()
+    let agents: u64 = 0u64
+    for e in listed {
+        if std.text.ends_with(e.name, ".jsonl") {
+            let n: u64 = read_lines(std.path.join(mail_dir.clone(), e.name.clone())).len()
+            out.push("  ${e.name}: ${n} messages\n")
+            agents += 1u64
+        }
+    }
+    out.push("agents: ${agents}\n")
+    .Ok(out)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args: Vec<str> = std.os.args()
+        let o: Opts = match parse_args(args, default_ring()) {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("buring: ${e.message}")
+                return 2u8
+            }
+        }
+        if o.cmd == "help" || o.cmd == "--help" || o.cmd == "-h" {
+            return emit(USAGE)
+        }
+        if o.cmd == "--version" || o.cmd == "-V" {
+            return emit("buring ${VERSION}\n")
+        }
+        if o.cmd.is_empty() {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        if o.cmd == "ring" {
+            return emit("${o.ring}\n")
+        }
+        let res: Result<str, Fail> = if o.cmd == "submit" {
+            cmd_submit(o)
+        } else if o.cmd == "reap" {
+            cmd_reap(o)
+        } else if o.cmd == "recv" {
+            cmd_recv(o)
+        } else if o.cmd == "peek" {
+            cmd_peek(o)
+        } else if o.cmd == "stats" {
+            cmd_stats(o)
+        } else {
+            .Err(fail_msg("unknown command '${o.cmd}' (try: buring help)"))
+        }
+        match res {
+            .Ok(t) => emit(t),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("buring: ${e.message}")
+                1u8
+            }
+        }
+    }
+}
+
+test "Sqe/Cqe/Msg encode and decode as one-line JSON" {
+    let sqe = Sqe { id: 3u64, from: "libraressa".clone(), to: "archivessa".clone(), subject: "find".clone(), body: "line1\nline2".clone() }
+    let line: str = std.json.encode(sqe)
+    assert !std.text.contains(line.clone(), "\n")
+    let back: Sqe = std.json.decode<Sqe>(line)?
+    assert back.id == 3u64
+    assert back.to == "archivessa"
+    assert back.body == "line1\nline2"
+    let cqe = Cqe { id: 3u64, to: "archivessa".clone(), status: "delivered".clone() }
+    assert std.json.encode(cqe) == "{\"id\":3,\"to\":\"archivessa\",\"status\":\"delivered\"}"
+}
+
+test "next_id counts past the highest id and completed_ids reads CQEs" {
+    let sq = ["{\"id\":1,\"from\":\"a\",\"to\":\"b\",\"subject\":\"s\",\"body\":\"\"}".clone(), "{\"id\":7,\"from\":\"a\",\"to\":\"b\",\"subject\":\"s\",\"body\":\"\"}".clone()].to_vec()
+    assert next_id(sq) == 8u64
+    assert next_id(Vec.new<str>()) == 1u64
+    let done: Vec<u64> = completed_ids(["{\"id\":1,\"to\":\"b\",\"status\":\"delivered\"}".clone(), "not json".clone()].to_vec())
+    assert done.len() == 1u64
+    assert done[0] == 1u64
+    assert has_u64(done, 1u64)
+    assert !has_u64(Vec.new<u64>(), 2u64)
+}
+
+test "advance_cursor moves by shown and clamps to total" {
+    assert advance_cursor(0u64, 2u64, 5u64) == 2u64
+    assert advance_cursor(4u64, 3u64, 5u64) == 5u64
+    assert advance_cursor(5u64, 0u64, 5u64) == 5u64
+}
+
+test "render_msg prints header and body" {
+    let m = Msg { id: 9u64, from: "a".clone(), to: "b".clone(), subject: "hi".clone(), body: "text".clone() }
+    let s: str = render_msg(m)
+    assert std.text.contains(s.clone(), "#9 from a → b: hi")
+    assert std.text.contains(s.clone(), "text")
+    let empty = Msg { id: 1u64, from: "a".clone(), to: "b".clone(), subject: "s".clone(), body: "".clone() }
+    assert !std.text.contains(render_msg(empty), "text")
+}

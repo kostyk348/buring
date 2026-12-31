@@ -1,0 +1,6 @@
+Package {
+    name: "buring"
+    version: "0.1.0"
+    entry: "buring.main"
+    ffi: Ffi {}
+}
