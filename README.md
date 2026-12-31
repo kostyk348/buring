@@ -10,6 +10,12 @@
 
 `buring` is the internal mailbox between agents (libraressa, archivessa, chartessa, forgessa…). Like io_uring, a sender does not deliver directly: it posts a **submission queue entry** (`sq.log`), a reaper turns pending SQEs into **completion queue entries** (`cq.log`) and mailbox lines (`mail/<agent>.jsonl`), and the receiver consumes messages from its cursor (`cursor/<agent>`). Everything is append-only JSONL on disk — inspectable with `cat`, no server, no Python.
 
+## Demo
+
+<p align="center"><img src="docs/demo.svg" alt="buring terminal demo" width="100%"></p>
+
+<p align="center"><img src="docs/flow.svg" alt="buring pipeline" width="100%"></p>
+
 ## Build and run
 
 ```sh
