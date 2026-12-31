@@ -1,3 +1,11 @@
+<p align="center"><img src="docs/icon.svg" width="88" height="88" alt="buring icon"></p>
+
+<p align="center"><img src="docs/banner.svg" alt="buring" width="100%"></p>
+
+<p align="center"><img src="docs/badge-blood.svg" alt="Blood 0.0.28"> <img src="docs/badge-version.svg" alt="version 0.1.0"> <img src="docs/badge-license.svg" alt="MITPA-1.3"> <img src="docs/badge-deps.svg" alt="std only"> <img src="docs/badge-tests.svg" alt="tests green"></p>
+
+<p align="center"><img src="docs/deck.svg" alt="buring deck" width="100%"></p>
+
 # buring
 
 **Agent mail with an io_uring-shaped ring: `submit` SQEs, `reap` completions, `recv` from per-agent mailboxes with a read cursor — written in Blood, zero dependencies.**
